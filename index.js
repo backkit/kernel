@@ -3,7 +3,7 @@ module.exports = ({appdir}) => {
   const path = require('path');
   const glob = require('glob');
   const awilix = require('awilix');
-  const camelCase = require('camelcase');
+  const camelCase = require('camelcase').default;
   const container = awilix.createContainer({
     injectionMode: awilix.InjectionMode.PROXY
   });
@@ -60,18 +60,20 @@ module.exports = ({appdir}) => {
   });
 
   // register services
-  fs.readdirSync(`${appdir}/services`).forEach(registerService);
+  fs.readdirSync(`${appdir}/services`).sort().forEach(registerService);
 
   // register service dependencies
+  const services = new Set();
   for (let i in container.registrations) {
     const serviceName = i;
     const service = container.resolve(serviceName);
-    if (service.register) {
+    services.add(service);
+    if (service?.register) {
       const ret = service.register();
       (Array.isArray(ret) ? ret : [ret])
         .forEach(pattern => {
           glob
-          .sync(pattern, {})
+          .sync(pattern, {}).sort()
           .forEach(filepath => {
             if (filepath.startsWith(appdir)) {
               const extname = path.extname(filepath);
@@ -107,22 +109,42 @@ module.exports = ({appdir}) => {
   }
 
   const entrypoint = process.env.ENTRYPOINT;
-  if (entrypoint) {
-    if (entrypoint === 'test' || entrypoint === 'TEST') {
-      return {
-        container
-      };
-    } else {
-      const runnable = container.resolve(entrypoint);
-      if (runnable.run) {
-        runnable.run();
-      } else {
-        console.error(`ENTRYPOINT must be a runnable service`);
-        process.exit(1);  
-      } 
+  let stopping;
+  const onSignal = () => stop().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+  const stop = () => stopping ??= (async () => {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    const errors = [];
+    for (const service of [...services].reverse()) {
+      try {
+        await service?.stop?.();
+      } catch (error) {
+        errors.push(error);
+      }
     }
-  } else {
-    console.error(`ENTRYPOINT env variable is required, it must be the name of an existing service`);
-    process.exit(1);
-  }
+    await container.dispose();
+    if (errors.length) throw new AggregateError(errors, 'Backkit shutdown failed');
+  })();
+
+  if (entrypoint?.toLowerCase() === 'test') return {container, stop};
+
+  const ready = (async () => {
+    if (!entrypoint) throw Error('ENTRYPOINT must name a runnable service');
+    const runnable = container.resolve(entrypoint);
+    if (typeof runnable?.run !== 'function') throw Error('ENTRYPOINT must be a runnable service');
+    await Promise.all([...services].map(service => service?.ready));
+    return runnable.run();
+  })();
+
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  ready.catch(async error => {
+    console.error(error);
+    process.exitCode = 1;
+    await onSignal();
+  });
+  return {container, ready, stop};
 };
