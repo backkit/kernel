@@ -4,7 +4,7 @@ const autoconf = require("@backkit/autoconf");
 autoconf('kernel')
 .generator(self => ([
   {
-    putFileOnce: `${self.rootServiceDir}${path.sep}..${path.sep}index.js`,
+    putFileOnce: path.resolve(self.rootServiceDir, '..', 'index.js'),
     content: 'require("@backkit/kernel")({appdir: `${__dirname}`});'
   },
   {
